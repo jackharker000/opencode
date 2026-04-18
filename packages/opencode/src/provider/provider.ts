@@ -886,6 +886,7 @@ export const Info = Schema.Struct({
   source: Schema.Literals(["env", "config", "custom", "api"]),
   env: Schema.Array(Schema.String),
   key: Schema.optional(Schema.String),
+  keys: Schema.optional(Schema.Array(Schema.String)),
   options: Schema.Record(Schema.String, Schema.Any),
   models: Schema.Record(Schema.String, Model),
 })
@@ -931,6 +932,7 @@ interface State {
   sdk: Map<string, BundledSDK>
   modelLoaders: Record<string, CustomModelLoader>
   varsLoaders: Record<string, CustomVarsLoader>
+  keyIndex: Record<string, number>
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/Provider") {}
@@ -1114,13 +1116,23 @@ const layer: Layer.Layer<
         // extend database from config
         for (const [providerID, provider] of configProviders) {
           const existing = database[providerID]
+          const mergedOptions = mergeDeep(existing?.options ?? {}, provider.options ?? {})
+          const configKeys = iife(() => {
+            const apiKey = mergedOptions.apiKey
+            if (Array.isArray(apiKey) && apiKey.length > 0) {
+              delete mergedOptions.apiKey
+              return apiKey as string[]
+            }
+            return undefined
+          })
           const parsed: Info = {
             id: ProviderID.make(providerID),
             name: provider.name ?? existing?.name ?? providerID,
             env: provider.env ?? existing?.env ?? [],
-            options: mergeDeep(existing?.options ?? {}, provider.options ?? {}),
+            options: mergedOptions,
             source: "config",
             models: existing?.models ?? {},
+            ...(configKeys ? { keys: configKeys } : {}),
           }
 
           for (const [modelID, model] of Object.entries(provider.models ?? {})) {
@@ -1217,10 +1229,11 @@ const layer: Layer.Layer<
           const providerID = ProviderID.make(id)
           if (disabled.has(providerID)) continue
           if (provider.type === "api") {
-            mergeProvider(providerID, {
-              source: "api",
-              key: provider.key,
-            })
+            const patch: Partial<Info> = { source: "api", key: provider.key }
+            if (provider.keys && provider.keys.length > 0) {
+              patch.keys = [provider.key, ...provider.keys]
+            }
+            mergeProvider(providerID, patch)
           }
         }
 
@@ -1270,7 +1283,14 @@ const layer: Layer.Layer<
           const partial: Partial<Info> = { source: "config" }
           if (provider.env) partial.env = provider.env
           if (provider.name) partial.name = provider.name
-          if (provider.options) partial.options = provider.options
+          if (provider.options) {
+            const opts = { ...provider.options }
+            if (Array.isArray(opts.apiKey) && opts.apiKey.length > 0) {
+              partial.keys = opts.apiKey as string[]
+              delete opts.apiKey
+            }
+            partial.options = opts
+          }
           mergeProvider(providerID, partial)
         }
 
@@ -1367,6 +1387,7 @@ const layer: Layer.Layer<
           sdk,
           modelLoaders,
           varsLoaders,
+          keyIndex: {} as Record<string, number>,
         }
       }),
     )
@@ -1411,7 +1432,16 @@ const layer: Layer.Layer<
         })
 
         if (baseURL !== undefined) options["baseURL"] = baseURL
-        if (options["apiKey"] === undefined && provider.key) options["apiKey"] = provider.key
+        if (options["apiKey"] === undefined) {
+          const multiKeys = provider.keys && provider.keys.length > 1 ? provider.keys : undefined
+          if (multiKeys) {
+            const idx = (s.keyIndex[model.providerID] ?? 0) % multiKeys.length
+            s.keyIndex[model.providerID] = (idx + 1) % multiKeys.length
+            options["apiKey"] = multiKeys[idx]
+          } else if (provider.key) {
+            options["apiKey"] = provider.key
+          }
+        }
         if (model.headers)
           options["headers"] = {
             ...options["headers"],
@@ -1535,11 +1565,12 @@ const layer: Layer.Layer<
     const getLanguage = Effect.fn("Provider.getLanguage")(function* (model: Model) {
       const s = yield* InstanceState.get(state)
       const envs = yield* env.all()
-      const key = `${model.providerID}/${model.id}`
-      if (s.models.has(key)) return s.models.get(key)!
+      const provider = s.providers[model.providerID]
+      const hasMultipleKeys = provider?.keys && provider.keys.length > 1
+      const cacheKey = `${model.providerID}/${model.id}`
+      if (!hasMultipleKeys && s.models.has(cacheKey)) return s.models.get(cacheKey)!
 
       return yield* Effect.promise(async () => {
-        const provider = s.providers[model.providerID]
         const sdk = await resolveSDK(model, s, envs)
 
         try {
@@ -1549,7 +1580,7 @@ const layer: Layer.Layer<
                 ...model.options,
               })
             : sdk.languageModel(model.api.id)
-          s.models.set(key, language)
+          if (!hasMultipleKeys) s.models.set(cacheKey, language)
           return language
         } catch (e) {
           if (e instanceof NoSuchModelError)

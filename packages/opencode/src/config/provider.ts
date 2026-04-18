@@ -81,7 +81,7 @@ export class Info extends Schema.Class<Info>("ProviderConfig")({
   options: Schema.optional(
     Schema.StructWithRest(
       Schema.Struct({
-        apiKey: Schema.optional(Schema.String),
+        apiKey: Schema.optional(Schema.Union([Schema.String, Schema.Array(Schema.String)])),
         baseURL: Schema.optional(Schema.String),
         enterpriseUrl: Schema.optional(Schema.String).annotate({
           description: "GitHub Enterprise URL for copilot authentication",
